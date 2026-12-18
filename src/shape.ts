@@ -1,6 +1,5 @@
 import { autoFields, constantFields } from "./auto.ts";
-import { AliasMap, isOpaqueId } from "./ids.ts";
-import { o200k, type Tokenizer } from "./tokens.ts";
+import { o200k } from "./tokens.ts";
 
 export type Json = null | boolean | number | string | Json[] | { [k: string]: Json };
 type Obj = { [k: string]: Json };
@@ -18,15 +17,12 @@ export interface ShapeOptions {
   offset?: number;
   /** Hard cap on output tokens. Rows that don't fit are declared, never dropped silently. */
   maxTokens?: number;
-  /** "json" = one compact JSON record per line (default). "tsv" = table; use only for models that pass the eval. */
-  format?: "json" | "tsv";
-  /** Session alias map for opaque IDs; false turns aliasing off. Default: a fresh map per call. */
-  ids?: AliasMap | false;
-  tokenizer?: Tokenizer;
   /** Name in the summary line. Default: the key holding the records. */
   label?: string;
   /** How the agent gets rows that were cut, e.g. `call again with cursor="…"`. */
   more?: string;
+  /** How the agent gets a sibling value the summary line names only by its size (`facets=[20 items]`), given its key. */
+  siblingMore?: (key: string) => string;
   /** Dotted paths to count values of, over every record (before any budget cut), so the model reads counts instead of counting. */
   counts?: string[];
   /** With fields "auto": string fields averaging more characters than this are left out. Default 200. */
@@ -38,7 +34,8 @@ export interface ShapeStats {
   shown: number;
   leftOut: string[];
   notInData: string[];
-  aliased: number;
+  /** Keys of sibling values named only by their size in the summary line. */
+  siblings: string[];
   inputBytes: number;
   outputBytes: number;
 }
@@ -54,7 +51,7 @@ const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null && !
 
 /**
  * Shape a JSON tool result for an agent: keep the fields the task needs, drop empty
- * values, shorten opaque IDs, fit a token budget, and say in the output what was left out.
+ * values, fit a token budget, and say in the output what was left out. One compact JSON record per line.
  * Fails open: anything it can't handle comes back unchanged.
  */
 export function shape(input: string, opts: ShapeOptions = {}): ShapeResult {
@@ -67,7 +64,7 @@ export function shape(input: string, opts: ShapeOptions = {}): ShapeResult {
   const found = findRecords(root);
   if (!found) return { text: input, passthrough: "no_records" };
 
-  const tok = opts.tokenizer ?? o200k;
+  const tok = o200k;
   const cleaned = found.records.map((r) => (clean(r) ?? {}) as Obj);
   const fields = opts.fields === "auto" ? autoFields(cleaned, opts.longText) : opts.fields?.length ? opts.fields : undefined;
   const constants = fields && (opts.hoist ?? opts.fields === "auto") ? constantFields(cleaned, fields) : {};
@@ -80,24 +77,16 @@ export function shape(input: string, opts: ShapeOptions = {}): ShapeResult {
   const empty = fromData ? emptyEverywhere(found.records, cleaned) : [];
   const ragged = fromData && hasRaggedRows(picked);
 
-  const ids = opts.ids === false ? undefined : (opts.ids ?? new AliasMap());
-  let aliased = 0;
-  const rows = ids
-    ? picked.map((r) =>
-        mapStrings(r, (s) => {
-          const a = isOpaqueId(s) ? ids.tryAlias(s, tok) : undefined;
-          if (a) aliased++;
-          return a ?? s;
-        }),
-      )
-    : picked;
-
-  const { head, body } = opts.format === "tsv" ? tsv(rows as Obj[]) : { head: [], body: rows.map((r) => JSON.stringify(r)) };
+  const body = picked.map((r) => oneLine(JSON.stringify(r)));
   const total = body.length;
   const start = Math.min(Math.max(opts.offset ?? 0, 0), total);
   const rest = body.slice(start);
   const label = opts.label ?? found.key ?? "records";
-  const meta = Object.entries(found.meta).map(([k, v]) => `${k}=${metaValue(v)}`);
+  const siblings = Object.keys(found.meta).filter((k) => tooBig(found.meta[k]!));
+  // A collapsed sibling gets its own "not shown" line when there is a way to fetch it, so it isn't named twice.
+  const meta = Object.entries(found.meta)
+    .filter(([k]) => !(opts.siblingMore && siblings.includes(k)))
+    .map(([k, v]) => `${k}=${metaValue(v)}`);
   const countLines = (opts.counts ?? []).map((f) => countLine(cleaned, f, total)).filter((l) => l !== undefined);
 
   // Squeeze levels when the budget is tight: 0 everything, 1 field lists shortened to a number and
@@ -112,13 +101,13 @@ export function shape(input: string, opts: ShapeOptions = {}): ShapeResult {
     if (leftOut.length) out.push(`# left out fields: ${level >= 1 ? `${leftOut.length} (list too long for budget)` : nameFields(leftOut)}`);
     if (notInData.length) out.push(`# not in data (null or missing in every record): ${notInData.join(", ")}`);
     if (start + n < total) out.push(`# ${total - start - n} records not shown${opts.more ? ` · ${opts.more}` : ""}`);
+    if (opts.siblingMore) for (const k of siblings) out.push(`# ${k}=${metaValue(found.meta[k]!)} not shown · ${opts.siblingMore(k)}`);
     if (level < 2) out.push(...countLines);
     else if (countLines.length) out.push(`# ${countLines.length} count lines left out for budget`);
-    if (aliased) out.push("# @1, @2… are short ids; pass them unchanged in tool calls");
-    return out;
+    return out.map(oneLine);
   };
   const render = (n: number, level = 0) =>
-    [...notes(n, level), ...(n ? head : []), ...rest.slice(0, n)].join("\n");
+    [...notes(n, level), ...rest.slice(0, n)].join("\n");
 
   let n = rest.length;
   let text: string;
@@ -129,7 +118,7 @@ export function shape(input: string, opts: ShapeOptions = {}): ShapeResult {
     const max = opts.maxTokens;
     // Count each row once, take the prefix that fits, then verify the real total
     // (BPE can merge across lines, so the sum is close but not exact).
-    let used = tok.count([...notes(total, 0), ...head].join("\n"));
+    let used = tok.count(notes(total, 0).join("\n"));
     n = 0;
     for (const line of rest) {
       used += tok.count(line) + 1;
@@ -141,67 +130,77 @@ export function shape(input: string, opts: ShapeOptions = {}): ShapeResult {
     for (let level = 1; level <= 2 && tok.count(text) > max; level++) text = render(n, level);
     // One record bigger than the whole budget would never be shown, and the "more" hint would point
     // back at the same offset forever. Show it with its long strings cut to fit, and say so.
-    // ponytail: cut-to-fit only; paging through one long field (a chars_from argument) if agents need the rest.
-    if (n === 0 && rest.length && opts.format !== "tsv") {
-      const row = rows[start] as Json;
+    // shortcut: show a prefix, add field pagination if callers need the suffix at the same budget.
+    if (n === 0 && rest.length) {
+      const row = picked[start] as Json;
       const longest = longestString(row);
       let [lo, hi] = [0, longest];
       while (lo <= hi) {
         const cap = (lo + hi) >> 1;
-        const line = JSON.stringify(mapStrings(row, (s) => (s.length > cap ? `${s.slice(0, cap)}…` : s)));
+        const line = oneLine(JSON.stringify(mapStrings(row, (s) => (s.length > cap ? `${s.slice(0, cap)}…` : s))));
         const note = `# record ${start + 1} is larger than the budget: text values cut to ${cap} characters (longest is ${longest})`;
         const t = [...notes(1, 2), note, line].join("\n");
         if (tok.count(t) <= max) [text, n, lo] = [t, 1, cap + 1];
         else hi = cap - 1;
       }
     }
-    // ponytail: last resort is one short line without meta; budgets under ~40 tokens still exceed it.
+    // A tiny library budget can be shorter than even the fallback message.
     if (tok.count(text) > max) {
       n = 0;
-      text = `# ${label}: showing 0 of ${total}; budget too small${opts.more ? ` · ${opts.more}` : ", raise maxTokens"}`;
+      text = oneLine(`# ${label}: showing 0 of ${total}; budget too small${opts.more ? ` · ${opts.more}` : ", raise maxTokens"}`);
     }
   }
 
   return {
     text,
-    stats: { records: total, shown: n, leftOut, notInData, aliased, inputBytes: input.length, outputBytes: text.length },
+    stats: { records: total, shown: n, leftOut, notInData, siblings, inputBytes: input.length, outputBytes: text.length },
   };
 }
 
-/** Same envelope with records cut to `fields` and nothing else changed. For fair benchmarks. */
-export function projectRecords(input: string, fields: string[]): Json {
-  const root: Json = JSON.parse(input);
-  const found = findRecords(root);
-  if (!found) return root;
-  const records = found.records.map((r) => pick(r, fields.map((f) => f.split("."))) ?? {});
-  return found.key ? { ...found.meta, [found.key]: records } : records;
+/** A sibling value exactly as the upstream sent it, by its key in the summary line (`facets` in `facets=[20 items]`). */
+export function sibling(input: string, key: string): Json | undefined {
+  try {
+    return findRecords(JSON.parse(input))?.raw.get(key);
+  } catch {
+    return undefined;
+  }
 }
 
 // The record list is the largest array whose items are all objects, at most 3 levels deep.
 // Everything outside it (total_count, next_cursor…) becomes meta, keyed by dotted path; empty values are dropped.
-function findRecords(root: Json): { records: Obj[]; key?: string; meta: Obj } | undefined {
+function findRecords(root: Json): { records: Obj[]; key?: string; meta: Obj; raw: Map<string, Json> } | undefined {
   let best: { records: Obj[]; path: string[] } | undefined;
+  let table = 0; // longest array of arrays seen
   const visit = (v: Json, path: string[]) => {
     if (Array.isArray(v)) {
-      if (v.length && v.every(isObj) && (!best || v.length > best.records.length)) best = { records: v as Obj[], path };
+      if (v.length && v.every(Array.isArray)) table = Math.max(table, v.length);
+      else if (v.length && v.every(isObj) && (!best || v.length > best.records.length)) best = { records: v as Obj[], path };
     } else if (isObj(v) && path.length < 3) {
       for (const [k, c] of Object.entries(v)) visit(c, [...path, k]);
     }
   };
   visit(root, []);
-  if (!best) return undefined;
+  // Rows without keys (a column list plus arrays of values: ClickHouse JSONCompact, Trino, Snowflake,
+  // Databricks) would make the column list look like the records and hide the data behind its size.
+  // Only when the array of arrays is at least as long as the record list: a short one next to real
+  // records (a bounding box, a range) is just another sibling.
+  if (!best || table >= best.records.length) return undefined;
 
   const meta: Obj = {};
+  const raw = new Map<string, Json>(); // uncleaned, for contextquant_more's path
   let node: Json = root;
   for (let i = 0; i < best.path.length && isObj(node); i++) {
     const step = best.path[i]!;
     for (const [k, v] of Object.entries(node)) {
       const c = k === step ? undefined : clean(v);
-      if (c !== undefined) meta[[...best.path.slice(0, i), k].join(".")] = c;
+      if (c === undefined) continue;
+      const key = [...best.path.slice(0, i), k].join(".");
+      meta[key] = c;
+      raw.set(key, v);
     }
     node = node[step]!;
   }
-  return { records: best.records, key: best.path.at(-1), meta };
+  return { records: best.records, key: best.path.at(-1), meta, raw };
 }
 
 // Paths that are null, "", [] or {} wherever they appear and never hold a value anywhere.
@@ -268,12 +267,19 @@ function pick(v: Json, paths: string[][]): Json | undefined {
   if (!isObj(v)) return undefined;
   const out: Obj = {};
   for (const [k, c] of Object.entries(v)) {
-    const sub = paths.filter((p) => p[0] === k).map((p) => p.slice(1));
+    const sub = paths.map((p) => under(p, k)).filter((p) => p !== undefined);
     if (!sub.length) continue;
     const x = pick(c, sub);
     if (x !== undefined) out[k] = x;
   }
   return Object.keys(out).length ? out : undefined;
+}
+
+// Paths are dotted, but a key can hold dots itself ("log.level", "app.kubernetes.io/name"), so a
+// path matches a key when they agree on every segment both have. Returns the rest of the path.
+function under(path: string[], key: string): string[] | undefined {
+  const ks = key.split(".");
+  return ks.every((s, i) => i >= path.length || path[i] === s) ? path.slice(ks.length) : undefined;
 }
 
 // Which leaf paths in the data were dropped (collapsed to the highest fully-dropped
@@ -324,13 +330,17 @@ function nameFields(paths: string[]): string {
 
 // "# count by <path> (all N records in this response): value k · …", most common first.
 // "in this response" because N is one page, not the API's total_count.
-// ponytail: top 20 values only; high-cardinality fields (names, ids) aren't worth counting anyway.
 function countLine(records: Obj[], path: string, total: number): string | undefined {
   const tally = new Map<string, number>();
   const leaves = (v: Json | undefined, p: string[], out: Set<string>): Set<string> => {
     if (Array.isArray(v)) v.forEach((x) => leaves(x, p, out));
     else if (p.length === 0) { if (v !== undefined && v !== null && typeof v !== "object") out.add(String(v)); }
-    else if (isObj(v)) leaves(v[p[0]!], p.slice(1), out);
+    else if (isObj(v)) {
+      for (const [k, c] of Object.entries(v)) {
+        const rest = under(p, k);
+        if (rest) leaves(c, rest, out);
+      }
+    }
     return out;
   };
   // Each record counts once per distinct value.
@@ -344,12 +354,17 @@ function countLine(records: Obj[], path: string, total: number): string | undefi
 
 // Sibling values (total_count, next_cursor…) go in the summary line as JSON. A big one (a second
 // list, facets) would eat the budget meant for records, so it's only named with its size.
-// ponytail: 120-char cutoff; shape the sibling too if agents need what's in it.
+const tooBig = (v: Json) => !!v && typeof v === "object" && JSON.stringify(v).length > 120;
 function metaValue(v: Json): string {
-  const j = JSON.stringify(v);
-  if (j.length <= 120 || !v || typeof v !== "object") return j;
-  return Array.isArray(v) ? `[${v.length} items]` : `{${Object.keys(v).length} keys}`;
+  if (!tooBig(v)) return JSON.stringify(v);
+  return Array.isArray(v) ? `[${v.length} items]` : `{${Object.keys(v!).length} keys}`;
 }
+
+// Notes are the trusted channel, so data printed there (key names, counted values, tool names) must
+// not start a line of its own. Escapes control characters and Unicode line breaks as \uXXXX, which
+// also keeps JSON rows valid JSON.
+const oneLine = (s: string) =>
+  s.replace(/[\u0000-\u001f\u007f\u0085\u2028\u2029]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
 
 function longestString(v: Json): number {
   if (typeof v === "string") return v.length;
@@ -364,26 +379,3 @@ function mapStrings(v: Json, fn: (s: string) => string): Json {
   if (isObj(v)) return Object.fromEntries(Object.entries(v).map(([k, c]) => [k, mapStrings(c, fn)]));
   return v;
 }
-
-// Nested objects flatten to dotted columns; arrays stay as one JSON cell.
-// Cells escape only \, tab, newline and CR, so there are no quoting rules to learn.
-// A line starting with # gets a \ in front so it can't pass for a note line.
-function tsv(rows: Obj[]): { head: string[]; body: string[] } {
-  const flat = rows.map((r) => {
-    const out: Record<string, Json> = {};
-    const walk = (v: Json, p: string) => {
-      if (isObj(v)) for (const [k, c] of Object.entries(v)) walk(c, p ? `${p}.${k}` : k);
-      else out[p] = v;
-    };
-    walk(r, "");
-    return out;
-  });
-  const cols = [...new Set(flat.flatMap((r) => Object.keys(r)))];
-  const cell = (v: Json | undefined) =>
-    v === undefined || v === null
-      ? ""
-      : (typeof v === "object" ? JSON.stringify(v) : String(v)).replace(/[\\\t\n\r]/g, (c) => ESC[c]!);
-  const line = (cells: string[]) => cells.join("\t").replace(/^#/, "\\#");
-  return { head: [line(cols.map((c) => cell(c)))], body: flat.map((r) => line(cols.map((c) => cell(r[c])))) };
-}
-const ESC: Record<string, string> = { "\\": "\\\\", "\t": "\\t", "\n": "\\n", "\r": "\\r" };

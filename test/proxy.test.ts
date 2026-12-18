@@ -70,6 +70,16 @@ describe("shapeToolText (auto policy)", () => {
     expect(JSON.parse(r.split("\n").find((l) => l.startsWith("{"))!)).toEqual({ number: 1, body: issues[0]!.body });
   });
 
+  test("a sibling list named only by its size comes back through contextquant_more path", () => {
+    const facets = Array.from({ length: 20 }, (_, i) => ({ value: `facet-${i}`, count: i }));
+    const store = new ResponseStore();
+    const out = shapeToolText(JSON.stringify({ items: issues, facets }), "search_issues", {}, store)!;
+    expect(out.text).toContain(`# facets=[20 items] not shown · call ${MORE_TOOL} with handle="r1" and path="facets"`);
+    const r = text(more({ handle: "r1", path: "facets", budget_tokens: 100_000 }, {}, store));
+    for (const f of facets) expect(r).toContain(`"value":"${f.value}","count":${f.count}`);
+    expect(more({ handle: "r1", path: "nope" }, {}, store).isError).toBe(true);
+  });
+
   test("configured fields and counts win over auto", () => {
     const cfg = { tools: { search_issues: { fields: ["number", "title"], counts: ["labels.name"] } } };
     const out = shapeToolText(page, "search_issues", cfg, new ResponseStore())!;
@@ -130,9 +140,9 @@ describe("cq proxy end to end", () => {
     }));
     try {
       const tools = (await client.listTools()).tools.map((t) => t.name);
-      expect(tools).toEqual(["person_search", MORE_TOOL]);
+      expect(tools).toEqual(["search_issues", MORE_TOOL]);
 
-      const first = text(await client.callTool({ name: "person_search", arguments: {} }));
+      const first = text(await client.callTool({ name: "search_issues", arguments: {} }));
       expect(o200k.count(first)).toBeLessThanOrEqual(1_500);
       const hint = first.match(/handle="(r\d+)" and offset=(\d+)/)!;
       expect(hint).not.toBeNull();

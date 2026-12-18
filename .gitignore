@@ -1,5 +1,6 @@
 node_modules/
 dist/
+/notes/
 .env
 .env.*
 
@@ -9,9 +10,8 @@ eval/results/**
 !eval/results/**/results.jsonl
 eval/results/_discarded*/
 
-# Captured payloads and local bench output
+# Local bench output (captured payloads in bench/compare/payloads/ are tracked, for replay)
 bench/out/
-payloads/
 
 # Local tool and editor state
 .claude/

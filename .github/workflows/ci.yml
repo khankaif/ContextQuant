@@ -14,3 +14,7 @@ jobs:
       - run: bun install --frozen-lockfile
       - run: bunx tsc --noEmit -p .
       - run: bun test
+      - name: Check standalone installation
+        run: |
+          bash install.sh
+          printf 'hello' | "$HOME/.local/bin/cq" shape - | grep -qx hello

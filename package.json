@@ -18,15 +18,14 @@
     "proxy"
   ],
   "type": "module",
-  "module": "src/index.ts",
+  "exports": "./dist/index.js",
   "bin": {
     "contextquant": "dist/cli.js",
     "cq": "dist/cli.js"
   },
   "files": [
-    "dist",
-    "src",
-    "bench/people.ts",
+    "dist/cli.js",
+    "dist/index.js",
     "README.md",
     "LICENSE"
   ],
@@ -35,15 +34,12 @@
   },
   "scripts": {
     "test": "bun test",
-    "bench": "bun src/cli.ts bench",
     "build": "bun build src/cli.ts --compile --outfile dist/cq",
-    "mcp": "bun src/cli.ts gateway",
-    "build:node": "bun build src/cli.ts --target node --outfile dist/cli.js",
+    "build:node": "bun build src/cli.ts --target node --outfile dist/cli.js && bun build src/index.ts --target node --packages external --outfile dist/index.js",
     "prepublishOnly": "bun test && bun run build:node"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.1",
-    "@toon-format/toon": "4.1.1",
     "js-tiktoken": "1.0.21",
     "zod": "^4.6.6"
   },

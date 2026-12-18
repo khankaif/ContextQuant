@@ -6,6 +6,8 @@
 //   cq-6k ContextQuant with --budget 6000, small enough that agy keeps it inline (agy saves
 //         results over ~27k characters to a file; the default budget gives 23-28k)
 //   trunc mcp-trunc-proxy (a competitor: stores big results, returns a preview + retrieval tool)
+//   silent ContextQuant's default shaping with every declaration stripped and no contextquant_more
+//         (see silentTrim): the ablation for "declaring the cuts matters". Not run yet.
 // By default the agent gets the MCP server only (no shell, no files). A "-shell" suffix (raw-shell,
 // cq-shell, trunc-shell; Claude backend only) also gives it Read, Grep and a Bash limited to
 // read-only text tools (jq, grep, head, tail, wc, sort, uniq, cat), so it can work on a result
@@ -17,16 +19,18 @@
 //   bun eval/github-agent.ts summary
 // Results: eval/results/github/<model>/results.jsonl (finished runs are skipped on re-run).
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 import { parseArgs } from "node:util";
 import { QUERIES } from "../bench/compare/queries.ts";
+import { ResponseStore, shapeToolText } from "../src/proxy.ts";
 
-const ROOT = new URL("..", import.meta.url).pathname;
+const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const REPLAY = `${ROOT}bench/compare/replay-server.ts`;
 const OUT = `${ROOT}eval/results/github`;
 const PAYLOADS = ["mcp-sdk-auth-bugs", "rust-bugs"];
 // cq-<n>k runs ContextQuant with --budget <n>000.
-const ARMS = ["raw", "cq", "cq-6k", "cq-4k", "cq-2k", "trunc", "raw-shell", "cq-shell", "cq-4k-shell", "cq-2k-shell", "trunc-shell"] as const;
+const ARMS = ["raw", "cq", "cq-6k", "cq-4k", "cq-2k", "trunc", "silent", "raw-shell", "cq-shell", "cq-4k-shell", "cq-2k-shell", "trunc-shell"] as const;
 const TRUNC_VERSION = "0.2.2";
 const SHELL_TOOLS =["jq", "grep", "head", "tail", "wc", "sort", "uniq", "cat"].map((c) => `Bash(${c}:*)`);
 type Arm = (typeof ARMS)[number];
@@ -64,6 +68,22 @@ export function tasks(): Task[] {
       t("body-no", "yesno", `Does the description (body) of issue #${no.number} mention "${word}"? Reply yes or no.`, "no"),
     ];
   });
+}
+
+/**
+ * What the silent arm's replay server returns: the cq arm's default shaping (same rows, same budget)
+ * with the declarations removed. Kept: the rows, the envelope values (total_count…) and the values
+ * printed once for every record, since those are data the cq arm also shows. Removed: the handle,
+ * "showing n of N", and the left-out / empty / not-shown lines. No contextquant_more is offered.
+ */
+export function silentTrim(raw: string): string {
+  const shaped = shapeToolText(raw, "search_issues", {}, new ResponseStore(1));
+  if (!shaped) return raw;
+  return shaped.text.split("\n").flatMap((l) => {
+    if (!l.startsWith("#") || l.startsWith("# same in every record:")) return [l];
+    const meta = l.match(/^# search_issues: showing \d+ of \d+(?: \(records [^)]*\))? · (.+)$/)?.[1];
+    return meta ? [`# ${meta}`] : [];
+  }).join("\n");
 }
 
 const lastParagraph = (s: string) =>
@@ -156,6 +176,7 @@ async function runOne(model: string, t: Task, arm: Arm, rep: number): Promise<Ro
   const shell = arm.endsWith("-shell");
   const base = arm.replace(/-shell$/, "");
   const server = base === "raw" ? { command: bun, args: [REPLAY], env }
+    : base === "silent" ? { command: bun, args: [REPLAY], env: { ...env, REPLAY_SILENT: "1" } }
     : base === "trunc" ? { command: "/bin/sh", args: ["-c", `exec npx -y mcp-trunc-proxy@${TRUNC_VERSION} -- "${bun}" "${REPLAY}" 2>>"${ws}/proxy.log"`], env }
     : { command: "/bin/sh", args: ["-c", `exec "${bun}" "${ROOT}src/cli.ts" proxy${/^cq-\d+k$/.test(base) ? ` --budget ${parseInt(base.slice(3)) * 1000}` : ""} -- "${bun}" "${REPLAY}" 2>>"${ws}/proxy.log"`], env };
   const start = Date.now();

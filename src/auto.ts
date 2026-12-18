@@ -50,7 +50,9 @@ export function autoFields(records: Obj[], longText = LONG_TEXT): string[] {
 
 /**
  * Fields with the same value in every record (3+ records), e.g. state=open on an "is:open" search.
- * shape() prints them once instead of in every row.
+ * shape() prints them once instead of in every row. Only fields with one value per record: hoisting
+ * the names out of a list of {name, value} items (env vars, OTel attributes) would leave each row's
+ * values with nothing to pair them with.
  */
 export function constantFields(records: Obj[], paths: string[]): Record<string, Json> {
   if (records.length < 3) return {};
@@ -58,9 +60,9 @@ export function constantFields(records: Obj[], paths: string[]): Record<string, 
   const out: Record<string, Json> = {};
   for (const path of paths) {
     const keys = perRecord.map((m) => JSON.stringify(m.get(path) ?? []));
-    if (keys[0] === "[]" || keys.some((k) => k !== keys[0])) continue;
-    const vals = perRecord[0]!.get(path)!;
-    out[path] = vals.length === 1 ? vals[0]! : vals;
+    const vals = perRecord[0]!.get(path) ?? [];
+    if (vals.length !== 1 || keys.some((k) => k !== keys[0])) continue;
+    out[path] = vals[0]!;
   }
   return out;
 }

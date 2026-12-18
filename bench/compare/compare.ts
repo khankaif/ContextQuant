@@ -4,17 +4,20 @@
 //   bun bench/compare/compare.ts --arms raw,cq,trunc,headroom
 //     trunc     npx -y mcp-trunc-proxy, wrapping the same replay server, default settings
 //     headroom  headroom-ai 0.43.1 compress() on the tool message (needs uv)
+//   bun bench/compare/compare.ts --latency               time one shaped call per payload, in process
 // Writes bench/out/compare/<arm>/<payload>.txt and prints a markdown table.
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { ResponseStore, shapeToolText } from "../../src/proxy.ts";
 import { o200k } from "../../src/tokens.ts";
 import { QUERIES } from "./queries.ts";
 
-const { values } = parseArgs({ options: { arms: { type: "string", default: "raw,cq" } } });
+const { values } = parseArgs({ options: { arms: { type: "string", default: "raw,cq" }, latency: { type: "boolean" } } });
 const arms = values.arms!.split(",");
-const here = new URL(".", import.meta.url).pathname;
+const here = fileURLToPath(new URL(".", import.meta.url));
 const replay = ["bun", `${here}replay-server.ts`];
 const OUT = "bench/out/compare";
 
@@ -59,6 +62,25 @@ function kept(fact: string, out: string): boolean {
   const v = rest.join(":");
   if (kind === "number" || kind === "total_count") return new RegExp(`(^|[^0-9])${v}([^0-9]|$)`).test(out);
   return out.includes(v) || out.includes(JSON.stringify(v).slice(1, -1));
+}
+
+// What the proxy adds per call: shapeToolText on the upstream text (shaping plus the before/after token
+// counts for the stderr line). Warm tokenizer and JIT; the stdio hop to the wrapped server isn't included.
+if (values.latency) {
+  console.log(`${process.versions.bun ? `bun ${process.versions.bun}` : `node ${process.versions.node}`}, ${process.platform}-${process.arch}\n`);
+  console.log("| payload | KB | median ms | min | max |\n|---|---|---|---|---|");
+  for (const q of QUERIES) {
+    const raw = readFileSync(`${here}payloads/${q.name}.txt`, "utf8");
+    const time = () => {
+      const t0 = performance.now();
+      shapeToolText(raw, "search_issues", {}, new ResponseStore(1));
+      return performance.now() - t0;
+    };
+    for (let i = 0; i < 3; i++) time();
+    const ms = Array.from({ length: 21 }, time).sort((a, b) => a - b);
+    console.log(`| ${q.name} | ${Math.round(raw.length / 1024)} | ${ms[10]!.toFixed(1)} | ${ms[0]!.toFixed(1)} | ${ms.at(-1)!.toFixed(1)} |`);
+  }
+  process.exit(0);
 }
 
 const rows: string[] = [];

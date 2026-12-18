@@ -3,11 +3,12 @@
 //   bun bench/compare/capture.ts            writes bench/compare/payloads/<name>.txt
 // No token needed for public search; GITHUB_PERSONAL_ACCESS_TOKEN in the env is passed through if set.
 import { mkdirSync, writeFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { QUERIES } from "./queries.ts";
 
-const dir = new URL("./payloads/", import.meta.url).pathname;
+const dir = fileURLToPath(new URL("./payloads/", import.meta.url));
 mkdirSync(dir, { recursive: true });
 
 const client = new Client({ name: "cq-capture", version: "1" });

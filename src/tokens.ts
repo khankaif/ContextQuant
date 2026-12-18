@@ -11,7 +11,6 @@ function lazy(name: TiktokenEncoding): Tokenizer {
   return { name, count: (text) => (enc ??= getEncoding(name)).encode(text).length };
 }
 
-// OpenAI tokenizers stand in for "a real BPE tokenizer". Claude's tokenizer differs;
+// An OpenAI tokenizer stands in for "a real BPE tokenizer". Claude's tokenizer differs;
 // never present these counts as Claude counts.
 export const o200k = lazy("o200k_base");
-export const cl100k = lazy("cl100k_base");

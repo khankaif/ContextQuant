@@ -17,11 +17,14 @@ import {
   type Tool,
 } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
-import { shape } from "./shape.ts";
+import { shape, sibling } from "./shape.ts";
 import { o200k } from "./tokens.ts";
 
 export const MORE_TOOL = "contextquant_more";
-/** Stays under Claude Code's 10,000-token warning for one MCP tool result. */
+/**
+ * Aims below Claude Code's 10,000-token warning for one MCP tool result, with room to spare. Counted
+ * with o200k, not Claude's tokenizer, so Claude's own count of the same text can be higher.
+ */
 export const DEFAULT_PROXY_BUDGET = 8_000;
 export const DEFAULT_TIMEOUT_SECONDS = 600;
 
@@ -51,7 +54,7 @@ export type ProxyConfig = z.infer<typeof ProxyConfigSchema>;
 export class ResponseStore {
   private readonly items = new Map<string, { text: string; tool: string }>();
   private next = 1;
-  // ponytail: last 50 responses in memory; a size cap or disk spill if agents page through huge results.
+  // shortcut: limit entries by count, add a byte limit if large results strain memory.
   constructor(private readonly max = 50) {}
   put(text: string, tool: string): string {
     const handle = `r${this.next++}`;
@@ -88,7 +91,7 @@ export function shapeToolText(
   const offset = view.offset ?? 0;
   const budget = view.budget ?? policy.budget_tokens ?? cfg.budget_tokens ?? DEFAULT_PROXY_BUDGET;
   const longText = policy.long_text_chars ?? cfg.long_text_chars;
-  const opts = { fields, counts: policy.counts, ids: false as const, label: tool, offset, longText };
+  const opts = { fields, counts: policy.counts, label: tool, offset, longText };
   const probe = shape(text, opts).passthrough;
   if (probe === "not_json" || probe === "no_records") return undefined;
 
@@ -99,14 +102,19 @@ export function shapeToolText(
     let at = 0;
     let r;
     for (let i = 0; i < 4; i++) {
-      r = shape(text, { ...opts, maxTokens: max, more: `call ${MORE_TOOL} with handle="${handle}" and offset=${offset + at}` });
+      r = shape(text, {
+        ...opts,
+        maxTokens: max,
+        more: `call ${MORE_TOOL} with handle="${handle}" and offset=${offset + at}`,
+        siblingMore: (key) => `call ${MORE_TOOL} with handle="${handle}" and path=${JSON.stringify(key)}`,
+      });
       if (!r.stats || r.stats.shown === at) break;
       at = r.stats.shown;
     }
     return r!;
   };
   let r = fit(budget);
-  const cut = !!r.stats && (r.stats.leftOut.length > 0 || offset + r.stats.shown < r.stats.records);
+  const cut = !!r.stats && (r.stats.leftOut.length > 0 || r.stats.siblings.length > 0 || offset + r.stats.shown < r.stats.records);
   let out = r.text;
   if (cut) {
     r = fit(budget - o200k.count(receipt) - 1);
@@ -124,6 +132,7 @@ const MoreArgs = z.object({
   handle: z.string(),
   offset: z.number().int().min(0).optional(),
   fields: z.array(z.string().min(1)).optional(),
+  path: z.string().min(1).optional(),
   budget_tokens: z.number().int().min(256).optional(),
 });
 
@@ -131,7 +140,8 @@ export const MORE_TOOL_DEF: Tool = {
   name: MORE_TOOL,
   description:
     "Get what contextquant cut from an earlier tool result. Pass the handle from that result's notes, " +
-    'plus offset for the next records and/or fields for left-out fields (["*"] returns every field). ' +
+    'plus offset for the next records and/or fields for left-out fields (["*"] returns every field), ' +
+    'or path for a value the notes name only by its size (path="facets" for facets=[20 items]). ' +
     "Raise budget_tokens if the result says the budget is too small.",
   inputSchema: {
     type: "object",
@@ -139,6 +149,7 @@ export const MORE_TOOL_DEF: Tool = {
       handle: { type: "string", description: 'Handle from the notes, e.g. "r3"' },
       offset: { type: "integer", minimum: 0, description: "First record to return (0-based)" },
       fields: { type: "array", items: { type: "string" }, description: 'Dotted field paths, e.g. ["number", "body"], or ["*"]' },
+      path: { type: "string", description: 'Key of a value the notes show only by its size, e.g. "facets"; it comes back with its own handle' },
       budget_tokens: { type: "integer", minimum: 256, description: "Token cap for this result" },
     },
     required: ["handle"],
@@ -149,11 +160,20 @@ export const MORE_TOOL_DEF: Tool = {
 export function more(rawArgs: unknown, cfg: ProxyConfig, store: ResponseStore): CallToolResult {
   const args = MoreArgs.safeParse(rawArgs ?? {});
   if (!args.success) return { content: [{ type: "text", text: `invalid arguments: ${args.error.message}` }], isError: true };
-  const { handle, offset, fields, budget_tokens } = args.data;
+  const { handle, offset, fields, path, budget_tokens } = args.data;
   const entry = store.get(handle);
   if (!entry) return { content: [{ type: "text", text: `unknown or expired handle "${handle}"; call the original tool again` }], isError: true };
-  const view = { handle, offset, budget: budget_tokens, fields: fields?.includes("*") ? [] : fields };
-  const shaped = shapeToolText(entry.text, entry.tool, cfg, store, view);
+  const view = { offset, budget: budget_tokens, fields: fields?.includes("*") ? [] : fields };
+  if (path !== undefined) {
+    // The sibling becomes a result of its own: shaped if it is a record list, with a new handle for
+    // its cuts. A small or non-list value comes back as JSON. Named tool.path so the tool's field
+    // config doesn't apply to it.
+    const value = sibling(entry.text, path);
+    if (value === undefined) return { content: [{ type: "text", text: `no value at path "${path}" in ${handle}` }], isError: true };
+    const text = JSON.stringify(value);
+    return { content: [{ type: "text", text: shapeToolText(text, `${entry.tool}.${path}`, cfg, store, view)?.text ?? text }] };
+  }
+  const shaped = shapeToolText(entry.text, entry.tool, cfg, store, { ...view, handle });
   return { content: [{ type: "text", text: shaped?.text ?? entry.text }] };
 }
 
@@ -207,7 +227,7 @@ export async function runProxy(target: Upstream, cfg: ProxyConfig, version: stri
   const env = Object.fromEntries(Object.entries(process.env).filter((e): e is [string, string] => e[1] !== undefined));
   await upstream.connect(
     "url" in target
-      // ponytail: Streamable HTTP only, with fixed headers; add SSE fallback or OAuth if a server needs it.
+      // shortcut: Streamable HTTP with fixed headers, add OAuth if an upstream requires it.
       ? new StreamableHTTPClientTransport(new URL(target.url), { requestInit: { headers: target.headers } })
       // Default env for stdio children is a short safe list; the wrapped server needs its tokens.
       : new StdioClientTransport({ command: target.command, args: target.args, env, stderr: "inherit" }),
@@ -227,7 +247,7 @@ export async function runProxy(target: Upstream, cfg: ProxyConfig, version: stri
   const outputSchema = new Map<string, boolean>();
   // If the wrapped server has its own contextquant_more, it wins and ours is not offered.
   let upstreamHasMore = false;
-  // ponytail: progress notifications aren't relayed, so slow tools rely on this timeout alone.
+  // Slow calls rely on this timeout because the proxy doesn't relay progress notifications.
   const slow = { timeout: (cfg.timeout_seconds ?? DEFAULT_TIMEOUT_SECONDS) * 1000 };
 
   server.setRequestHandler(ListToolsRequestSchema, async (req) => {
