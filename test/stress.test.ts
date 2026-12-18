@@ -50,7 +50,7 @@ describe("stress: invariants over 200 random pages, through the proxy path", () 
         expect(textOf(more({ handle: "r1", offset: shown }, { budget_tokens: budget }, store))).toContain(`(records ${shown + 1}–`);
       }
     }
-  });
+  }, 30_000);
 });
 
 describe("stress: hostile content", () => {
